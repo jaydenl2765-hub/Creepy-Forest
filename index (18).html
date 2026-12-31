@@ -1,0 +1,1244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monster Forest VR</title>
+<style>
+  body { margin: 0; overflow: hidden; font-family: sans-serif; background: #111; }
+  #mp { position: fixed; top: 70px; left: 12px; z-index: 2; color: #fff; }
+  #mp input, #mp button { font-size: 18px; padding: 8px; }
+  #help { position: fixed; top: 12px; left: 12px; right: 12px; color: #fff; text-shadow: 0 1px 3px #000; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="help">Press <b>Enter VR</b>. Push the ground with your hands to move. Grab walls and climb fast, or you'll slide. Right stick turns. A restarts. Climb to escape the monsters!</div>
+<div id="mp">
+  <input id="room" placeholder="room code" maxlength="20" autocomplete="off">
+  <button id="join">Play with friends</button>
+  <div id="status">Playing solo</div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---- Settings you can change ----
+const GRAVITY = 9.8;
+const ARM_LENGTH = 1.2;   // 1 = your real reach
+const JUMP_BOOST = 1.15;  // higher = bigger launches
+const MAX_SPEED = 7;
+const WALL_GRIP = 0.25;   // seconds your hand holds on a wall before sliding
+const SLIDE = 6;          // how quickly the slide speeds up (higher = more slippery)
+const HAND_R = 0.08, HEAD_R = 0.17, BODY_R = 0.22;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x05070a);
+scene.fog = new THREE.Fog(0x05070a, 5, 28);
+scene.add(new THREE.HemisphereLight(0x5566aa, 0x141008, 0.55));
+// ---- Night sky: gradient, stars and moon. It travels with you so it always looks far away ----
+const sky = new THREE.Group();
+scene.add(sky);
+const skyMaterial = options => new THREE.MeshBasicMaterial({ fog: false, depthWrite: false, ...options });
+
+{ // dome: matches the fog at the horizon, deep blue overhead
+  const geo = new THREE.SphereGeometry(180, 32, 16);
+  const low = new THREE.Color(0x05070a), high = new THREE.Color(0x0e1a36), c = new THREE.Color();
+  const colors = [];
+  for (let i = 0; i < geo.attributes.position.count; i++) {
+    const h = THREE.MathUtils.smoothstep(geo.attributes.position.getY(i) / 180, 0, 0.7);
+    c.copy(low).lerp(high, h).toArray(colors, i * 3);
+  }
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  const dome = new THREE.Mesh(geo, skyMaterial({ vertexColors: true, side: THREE.BackSide }));
+  dome.renderOrder = -3;
+  sky.add(dome);
+}
+
+let starSeed = 99;
+const starRand = () => (starSeed = (starSeed * 16807) % 2147483647) / 2147483647;
+function stars(count, size, brightness, band) {
+  const points = [], colors = [], v = new THREE.Vector3(), c = new THREE.Color();
+  while (points.length < count * 3) {
+    const a = starRand() * Math.PI * 2;
+    if (band) {                    // a faint Milky Way: a tilted, fuzzy ring of stars
+      v.set(Math.cos(a), (starRand() - 0.5) * (starRand() * 0.5), Math.sin(a))
+       .applyAxisAngle(new THREE.Vector3(1, 0, 0.4).normalize(), 1.1);
+    } else {
+      const y = starRand();
+      v.set(Math.cos(a) * Math.sqrt(1 - y * y), y, Math.sin(a) * Math.sqrt(1 - y * y));
+    }
+    if (v.y < 0.04) continue;
+    v.normalize().multiplyScalar(170);
+    points.push(v.x, v.y, v.z);
+    c.set([0xffffff, 0xbfd4ff, 0xfff0d0][Math.floor(starRand() * 3)])
+     .multiplyScalar(brightness * (0.5 + starRand() * 0.5));
+    colors.push(c.r, c.g, c.b);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  const cloud = new THREE.Points(geo, new THREE.PointsMaterial({ size, sizeAttenuation: false,
+    vertexColors: true, fog: false, depthWrite: false }));
+  cloud.renderOrder = -2;
+  sky.add(cloud);
+}
+stars(1800, 1.6, 0.7);         // faint
+stars(350, 2.8, 1);            // medium
+stars(40, 4.5, 1);             // bright
+stars(2500, 1.2, 0.35, true);  // Milky Way
+
+function picture(width, height, pixel) {            // paint a texture with code
+  const data = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) data.set(pixel(x / width, y / height), (y * width + x) * 4);
+  }
+  const t = new THREE.DataTexture(data, width, height);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.magFilter = t.minFilter = THREE.LinearFilter;
+  t.needsUpdate = true;
+  return t;
+}
+
+const moon = new THREE.Group();
+{
+  const MOON_R = 9;
+  // smooth random bumps in 3D, for blotchy rock
+  const hash = (x, y, z) => { const n = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453; return n - Math.floor(n); };
+  const mix = THREE.MathUtils.lerp, ease = t => t * t * (3 - 2 * t);
+  function bumps(p, scale) {
+    const x = p.x * scale, y = p.y * scale, z = p.z * scale;
+    const X = Math.floor(x), Y = Math.floor(y), Z = Math.floor(z);
+    const u = ease(x - X), v = ease(y - Y), w = ease(z - Z);
+    const at = (a, b, c) => hash(X + a, Y + b, Z + c);
+    return mix(mix(mix(at(0,0,0), at(1,0,0), u), mix(at(0,1,0), at(1,1,0), u), v),
+               mix(mix(at(0,0,1), at(1,0,1), u), mix(at(0,1,1), at(1,1,1), u), v), w);
+  }
+  const onSphere = (lon, lat) => new THREE.Vector3(Math.cos(lat) * Math.sin(lon), Math.sin(lat), Math.cos(lat) * Math.cos(lon));
+  const craters = Array.from({ length: 140 }, (_, i) => ({
+    at: onSphere(starRand() * Math.PI * 2, Math.asin(starRand() * 2 - 1)),
+    r: i < 6 ? 0.14 + starRand() * 0.1 : 0.02 + starRand() ** 2 * 0.09 }));
+  const light = new THREE.Vector3(-0.55, 0.3, 0.78).normalize();     // where the sunlight comes from
+  const p = new THREE.Vector3();
+  const surface = picture(512, 256, (u, v) => {
+    // same layout as the sphere's own texture coordinates
+    const phi = u * Math.PI * 2, theta = (1 - v) * Math.PI;
+    p.set(-Math.cos(phi) * Math.sin(theta), Math.cos(theta), Math.sin(phi) * Math.sin(theta));
+    let shade = 200 + (bumps(p, 6) - 0.5) * 40 + (bumps(p, 17) - 0.5) * 34 + (bumps(p, 45) - 0.5) * 22;
+    shade -= THREE.MathUtils.smoothstep(bumps(p, 2.2), 0.48, 0.68) * 75;      // dark "seas"
+    for (const c of craters) {
+      const d = p.distanceTo(c.at) / c.r;
+      if (d > 1.4) continue;
+      const sunSide = (p.x - c.at.x) * light.x + (p.y - c.at.y) * light.y;
+      if (d < 0.85) shade += -22 + (sunSide < 0 ? 26 : -20) * d;              // bowl with shadow
+      else shade += 38 * Math.max(0, 1 - Math.abs(d - 1) / 0.3);              // bright rim
+    }
+    const lit = 0.12 + 0.88 * THREE.MathUtils.smoothstep(p.dot(light), -0.15, 0.6);
+    const g = THREE.MathUtils.clamp(shade * lit, 0, 255);
+    return [g, g * 0.97, g * 0.9, 255];
+  });
+  const ball = new THREE.Mesh(new THREE.SphereGeometry(MOON_R, 48, 32), skyMaterial({ map: surface }));
+  ball.renderOrder = -1;
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ fog: false, depthWrite: false,
+    transparent: true, blending: THREE.AdditiveBlending,
+    map: picture(128, 128, (u, v) => {
+      const d = Math.hypot(u - 0.5, v - 0.5) * 2;
+      return [150, 165, 200, 110 * Math.max(0, 1 - d) ** 2];
+    }) }));
+  glow.scale.setScalar(MOON_R * 7);
+  glow.renderOrder = -2;
+  moon.add(glow, ball);
+  moon.position.set(-50, 70, -125);
+  ball.lookAt(moon.position.clone().negate());   // lit face toward you
+  sky.add(moon);
+}
+
+const rig = new THREE.Group();   // moves the player through the world
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 200);
+camera.position.set(0, 1.6, 0);
+rig.add(camera);
+scene.add(rig);
+const torch = new THREE.SpotLight(0xfff0cc, 58, 30, 0.62, 0.6, 1.4);   // your flashlight
+torch.target.position.set(0, -0.1, -1);
+camera.add(torch, torch.target);
+
+// ---- World: every solid thing is a box ----
+const solids = [];
+function box(x, y, z, w, h, d, color) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d),
+                              new THREE.MeshLambertMaterial({ color }));
+  mesh.position.set(x, y, z);
+  scene.add(mesh);
+  const solid = new THREE.Box3().setFromCenterAndSize(mesh.position, new THREE.Vector3(w, h, d));
+  solids.push(solid);
+  return { mesh, solid };
+}
+const HALF = 45;                                             // map is 90 m across
+box(0, -0.5, 0, HALF * 2, 1, HALF * 2, 0x1a2216);
+for (const s of [-1, 1]) {
+  box(s * (HALF + 0.5), 4, 0, 1, 8, HALF * 2 + 2, 0x070b08);
+}
+box(0, 4, HALF + 0.5, HALF * 2 + 2, 8, 1, 0x070b08);
+// North side: a wall with a 5 m gap for the gate
+for (const s of [-1, 1]) box(s * 24.25, 4, -HALF - 0.5, 43.5, 8, 1, 0x070b08);
+const gate = box(0, 3, -HALF - 0.5, 5, 6, 0.4, 0x3a3f46);
+for (let x = -2; x <= 2; x += 0.8) {                         // iron bars
+  const bar = new THREE.Mesh(new THREE.BoxGeometry(0.16, 6, 0.6),
+                             new THREE.MeshLambertMaterial({ color: 0x15181c }));
+  bar.position.x = x;
+  gate.mesh.add(bar);
+}
+const lamps = [-1, 1].map(s => {                             // gate posts with lamps
+  box(s * 3, 3.25, -HALF - 0.5, 1, 6.5, 1.4, 0x55524c);
+  const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.35, 12, 8),
+                              new THREE.MeshBasicMaterial({ color: 0xff2a1a, fog: false }));
+  lamp.position.set(s * 3, 6.9, -HALF - 0.5);
+  scene.add(lamp);
+  return lamp;
+});
+// The way out, behind the gate
+box(0, -0.5, -HALF - 5, 8, 1, 10, 0x3b3a30);
+for (const s of [-1, 1]) box(s * 4.5, 4, -HALF - 5.5, 1, 8, 9, 0x070b08);
+box(0, 4, -HALF - 10.5, 10, 8, 1, 0x070b08);
+const beam = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 60, 16, 1, true),
+  new THREE.MeshBasicMaterial({ color: 0xfff1b0, transparent: true, opacity: 0.35, fog: false, depthWrite: false }));
+beam.position.set(0, 30, -HALF - 6);
+beam.visible = false;
+scene.add(beam);
+
+// Orbs sit above these spots: [x, z, stump height]
+const places = [[0,-7,1.8],[18,-14,2.4],[-20,-18,2.6],[32,4,2.2],[-34,6,2],[10,24,3],
+                [-14,30,2.4],[36,-34,2.6],[-37,-36,2.2],[35,36,2.4],[-36,35,2.8],[2,-38,3]];
+for (const [x, z, h] of places) box(x, h / 2, z, 1.7, h, 1.7, 0x4a3524);
+
+// Trees. The same "random" layout every time.
+let seed = 7;
+const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const trees = [];
+for (let gx = -40; gx <= 40; gx += 6.5) {
+  for (let gz = -40; gz <= 40; gz += 6.5) {
+    const x = gx + (rand() - 0.5) * 4, z = gz + (rand() - 0.5) * 4;
+    if (Math.hypot(x, z) < 4 || places.some(p => Math.hypot(x - p[0], z - p[1]) < 2.5)) continue;
+    trees.push({ x, z, dead: rand() < 0.35 });
+  }
+}
+// ---- Lobby: the safe, lit clearing in the middle where everyone spawns ----
+const LOBBY = 3;                                             // half its width, so 6 m across
+const inLobby = (p, extra = 0) => Math.abs(p.x) < LOBBY + extra && Math.abs(p.z) < LOBBY + extra;
+for (let i = trees.length - 1; i >= 0; i--) if (inLobby(trees[i], 3)) trees.splice(i, 1);
+
+// Draw all copies of a shape in one go, so the headset stays smooth
+const dummy = new THREE.Object3D();
+function many(geo, color, list, place) {
+  const mesh = new THREE.InstancedMesh(geo, new THREE.MeshLambertMaterial({ color }), list.length);
+  list.forEach((item, i) => {
+    dummy.position.set(0, 0, 0); dummy.rotation.set(0, 0, 0); dummy.scale.set(1, 1, 1);
+    place(dummy, item);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+  });
+  scene.add(mesh);
+}
+for (const t of trees) {
+  solids.push(new THREE.Box3(new THREE.Vector3(t.x - 0.45, 0, t.z - 0.45),
+                             new THREE.Vector3(t.x + 0.45, 5, t.z + 0.45)));
+}
+many(new THREE.BoxGeometry(0.9, 5, 0.9), 0x2e2119, trees, (d, t) => d.position.set(t.x, 2.5, t.z));
+const pines = trees.filter(t => !t.dead), dead = trees.filter(t => t.dead);
+for (let i = 0; i < 3; i++) {
+  many(new THREE.ConeGeometry(2.2 * (1 - i * 0.22), 1.8, 7), 0x0f2a1c, pines,
+       (d, t) => d.position.set(t.x, 5.2 + i * 0.9, t.z));
+}
+for (const side of [-1, 1]) {                                // crooked bare branches
+  many(new THREE.BoxGeometry(0.14, 2.2, 0.14), 0x2e2119, dead, (d, t) => {
+    d.position.set(t.x + side * 0.8, 4.4 + side * 0.4, t.z);
+    d.rotation.z = -side * 0.9;
+  });
+}
+// Bushes
+const bushes = Array.from({ length: 90 }, () => ({ x: rand() * 84 - 42, z: rand() * 84 - 42, size: 0.5 + rand() * 0.5 }))
+  .filter(b => !inLobby(b, 1.5));
+many(new THREE.IcosahedronGeometry(1, 0), 0x12301c, bushes, (d, b) => {
+  d.position.set(b.x, b.size * 0.4, b.z);
+  d.scale.setScalar(b.size);
+});
+// Old gravestones
+const graves = Array.from({ length: 40 }, () => ({ x: rand() * 80 - 40, z: rand() * 80 - 40, tilt: rand() - 0.5 }))
+  .filter(g => !inLobby(g, 1.5));
+many(new THREE.BoxGeometry(0.6, 0.9, 0.15), 0x5c6166, graves, (d, g) => {
+  d.position.set(g.x, 0.4, g.z);
+  d.rotation.z = g.tilt * 0.5;
+});
+
+const door = box(0, 1.2, -LOBBY, 1.6, 2.4, 0.3, 0x5a2d1a);   // only appears once you've left
+solids.splice(solids.indexOf(door.solid), 1);
+door.mesh.visible = false;
+let leftLobby = false;                                       // each player has their own
+{ // cabin: walls, roof, a doorway on the north side, floor and lights
+  const wall = 0x5c4028;
+  box(0, 1.7, LOBBY, LOBBY * 2 + 0.3, 3.4, 0.3, wall);                        // south
+  for (const s of [-1, 1]) {
+    box(s * LOBBY, 1.7, 0, 0.3, 3.4, LOBBY * 2 + 0.3, wall);                  // east, west
+    box(s * 1.975, 1.7, -LOBBY, 2.35, 3.4, 0.3, wall);                        // beside the door
+  }
+  box(0, 2.9, -LOBBY, 1.6, 1, 0.3, wall);                                     // above the door
+  box(0, 3.55, 0, LOBBY * 2 + 0.6, 0.3, LOBBY * 2 + 0.6, 0x2b1d14);           // roof
+  for (let i = 0; i < LOBBY * 2; i++) {                        // planks (looks only)
+    const plank = new THREE.Mesh(new THREE.PlaneGeometry(0.96, LOBBY * 2),
+      new THREE.MeshLambertMaterial({ color: i % 2 ? 0x8a6038 : 0x76512f }));
+    plank.rotation.x = -Math.PI / 2;
+    plank.position.set(-LOBBY + 0.5 + i, 0.012, 0);
+    scene.add(plank);
+  }
+  const bulb = new THREE.MeshBasicMaterial({ color: 0xffdc8a, fog: false });
+  const lamp = (x, y, z, size) => {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(size, 10, 8), bulb);
+    m.position.set(x, y, z);
+    scene.add(m);
+  };
+  lamp(0, 3.2, 0, 0.22);
+  lamp(0, 2.75, -LOBBY - 0.25, 0.14);                          // outside, above the door
+  for (let t = -2.5; t <= 2.5; t += 0.5) {                     // strings of little lights
+    for (const s of [-1, 1]) {
+      lamp(t, 3.15, s * (LOBBY - 0.22), 0.05);
+      lamp(s * (LOBBY - 0.22), 3.15, t, 0.05);
+    }
+  }
+  const light = new THREE.PointLight(0xffb860, 14, 12, 1.6);
+  light.position.set(0, 2.8, 0);
+  scene.add(light);
+  const art = document.createElement('canvas');
+  art.width = 512; art.height = 128;
+  const g = art.getContext('2d');
+  g.fillStyle = '#3b2716'; g.fillRect(0, 0, 512, 128);
+  g.fillStyle = '#ffdc8a'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = 'bold 54px sans-serif'; g.fillText('EXIT', 256, 42);
+  g.font = 'bold 36px sans-serif'; g.fillText('There is no way back', 256, 96);
+  const texture = new THREE.CanvasTexture(art);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.8, 0.45),
+                              new THREE.MeshBasicMaterial({ map: texture }));
+  sign.position.set(0, 2.85, -LOBBY + 0.17);
+  scene.add(sign);
+}
+
+// The door slams behind you
+function lockDoor() {
+  leftLobby = true;
+  door.mesh.visible = true;
+  solids.push(door.solid);
+  tone('sine', 120, 35, 0.5, 0.8);
+  noise(0, 0.25, 500, 0.9);
+}
+function unlockDoor() {
+  if (leftLobby) solids.splice(solids.indexOf(door.solid), 1);
+  leftLobby = false;
+  door.mesh.visible = false;
+}
+// Put your head (not just your play space) near the middle of the cabin
+function placeInLobby() {
+  rig.position.set(((slot % 3) - 1) * 0.8 - camera.position.x, 0,
+                   (Math.floor(slot / 3) - 1) * 0.8 - camera.position.z);
+}
+
+// Invisible barriers above the edges and the gate. They block your body, not your hands,
+// so you can't climb them.
+function barrier(x, z, w, d, bottom) {
+  const solid = new THREE.Box3(new THREE.Vector3(x - w / 2, bottom, z - d / 2),
+                               new THREE.Vector3(x + w / 2, 200, z + d / 2));
+  solid.invisible = true;
+  solids.push(solid);
+}
+for (const s of [-1, 1]) barrier(s * (HALF + 0.5), 0, 1, HALF * 2 + 2, 8);   // east, west
+barrier(0, HALF + 0.5, HALF * 2 + 2, 1, 8);                                  // south
+barrier(0, -HALF - 0.5, HALF * 2 + 2, 1, 8);                                 // north
+barrier(0, -HALF - 0.5, 5, 1, 6);                                            // right above the gate
+for (const s of [-1, 1]) barrier(s * 4.5, -HALF - 5.5, 1, 9, 8);             // exit path
+barrier(0, -HALF - 10.5, 10, 1, 8);
+
+// Push a sphere out of any box. Returns the surface direction, or null if not touching.
+const closest = new THREE.Vector3();
+function pushOut(p, r, isHand = r === HAND_R) {
+  let normal = null;
+  for (const b of solids) {
+    if (isHand && b.invisible) continue;
+    b.clampPoint(p, closest);
+    const dist = p.distanceTo(closest);
+    if (dist >= r) continue;
+    const n = new THREE.Vector3();
+    if (dist > 1e-6) {
+      n.subVectors(p, closest).divideScalar(dist);
+      p.copy(closest).addScaledVector(n, r);
+    } else {                       // centre is inside the box: leave by the nearest face
+      let best = Infinity, axis = 'y', sign = 1;
+      for (const a of ['x', 'y', 'z']) {
+        if (p[a] - b.min[a] < best) { best = p[a] - b.min[a]; axis = a; sign = -1; }
+        if (b.max[a] - p[a] < best) { best = b.max[a] - p[a]; axis = a; sign = 1; }
+      }
+      n[axis] = sign;
+      p[axis] = (sign > 0 ? b.max[axis] : b.min[axis]) + sign * r;
+    }
+    normal = n;
+  }
+  return normal;
+}
+
+// ---- Hands: chunky gorilla hands with fingers ----
+const fur = new THREE.MeshLambertMaterial({ color: 0x4a4038, emissive: 0x0d0b09 });
+const pad = new THREE.MeshLambertMaterial({ color: 0x8a6f62, emissive: 0x150f0d });
+function blob(parent, radius, length, material, x, y, z) {   // rounded segment pointing forward
+  const m = new THREE.Mesh(new THREE.CapsuleGeometry(radius, length, 4, 10), material);
+  m.rotation.x = Math.PI / 2;
+  m.position.set(x, y, z);
+  parent.add(m);
+  return m;
+}
+// Built as a right hand: fingers forward, thumb up, palm facing left. The left one is mirrored.
+function makeHand() {
+  const hand = new THREE.Group();
+  const palm = blob(hand, 0.055, 0.04, fur, 0, 0, 0.01);
+  palm.scale.set(0.75, 1, 1.35);
+  blob(hand, 0.038, 0.03, pad, -0.022, 0, 0.01).scale.set(0.5, 1, 1.5);
+  const fingers = [0.048, 0, -0.048].map(y => {
+    const knuckle = new THREE.Group();
+    knuckle.position.set(0, y, -0.05);
+    blob(knuckle, 0.024, 0.04, fur, 0, 0, -0.03);
+    const joint = new THREE.Group();
+    joint.position.z = -0.065;
+    blob(joint, 0.022, 0.03, pad, 0, 0, -0.022);
+    knuckle.add(joint);
+    hand.add(knuckle);
+    return { knuckle, joint };
+  });
+  const thumb = new THREE.Group();
+  thumb.position.set(-0.02, 0.055, 0.02);
+  thumb.rotation.x = 0.55;
+  blob(thumb, 0.028, 0.05, fur, 0, 0, -0.035);
+  hand.add(thumb);
+  return { hand, fingers, thumb };
+}
+
+const hands = [0, 1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  const aim = renderer.xr.getController(i);      // tells us which way you're pointing
+  rig.add(grip, aim);
+  const model = makeHand();
+  const mesh = model.hand;
+  mesh.visible = false;
+  scene.add(mesh);
+  const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.07, 1, 10), fur);
+  scene.add(arm);
+  const h = { grip, aim, mesh, arm, model, side: i ? 'right' : 'left',
+              pos: new THREE.Vector3(), normal: new THREE.Vector3(),
+              anchored: false, ready: false, want: new THREE.Vector3() };
+  aim.addEventListener('connected', e => {
+    h.side = e.data.handedness;
+    mesh.scale.x = h.side === 'left' ? -1 : 1;
+  });
+  mesh.scale.x = i ? 1 : -1;
+  return h;
+});
+
+// Point the hands the way the controllers point, and stretch an arm back to each shoulder
+const up = new THREE.Vector3(0, 1, 0);
+function drawHands() {
+  rig.updateMatrixWorld(true);
+  const headTurn = camera.getWorldQuaternion(new THREE.Quaternion());
+  const across = new THREE.Vector3(1, 0, 0).applyQuaternion(headTurn).setY(0).normalize();
+  for (const h of hands) {
+    h.arm.visible = h.mesh.visible;
+    if (!h.mesh.visible) continue;
+    h.mesh.quaternion.copy(rig.quaternion).multiply(h.aim.quaternion);
+    const shoulder = headWorld().addScaledVector(across, h.side === 'left' ? -0.2 : 0.2);
+    shoulder.y -= 0.25;
+    const wrist = new THREE.Vector3(0, 0, 0.08).applyQuaternion(h.mesh.quaternion).add(h.pos);
+    const along = wrist.clone().sub(shoulder);
+    h.arm.position.copy(shoulder).addScaledVector(along, 0.5);
+    h.arm.scale.y = along.length();
+    h.arm.quaternion.setFromUnitVectors(up, along.normalize());
+  }
+}
+
+// Fingers curl as you squeeze: trigger = first finger, side button = the other two
+function curl(h, trigger, squeeze) {
+  h.model.fingers.forEach((f, i) => {
+    const bend = 0.15 + 1.2 * (i === 0 ? trigger : squeeze);
+    f.knuckle.rotation.y = bend;
+    f.joint.rotation.y = bend;
+  });
+  h.model.thumb.rotation.y = 0.2 + 0.6 * squeeze;
+}
+
+// Where the controller says the hand is, in world space
+function handTarget(hand, out) {
+  const shoulder = camera.position.clone();
+  shoulder.y -= 0.2;
+  out.copy(hand.grip.position).sub(shoulder).multiplyScalar(ARM_LENGTH).add(shoulder);
+  return out.applyMatrix4(rig.matrixWorld);
+}
+
+// ---- Orbs ----
+const spots = places.map(([x, z, h]) => [x, h + 0.45, z]);
+const orbs = spots.map(s => {
+  const orb = new THREE.Mesh(new THREE.IcosahedronGeometry(0.2, 1),
+                             new THREE.MeshBasicMaterial({ color: 0x66ffc4, fog: false }));
+  orb.position.set(...s);
+  scene.add(orb);
+  return orb;
+});
+
+// ---- Monsters ----
+const SAFE_HEIGHT = 1.9;          // head higher than this = they can't reach you
+const starts = [[-30,-30],[30,-30],[0,35],[-40,15],[40,18]];
+const skin = new THREE.MeshLambertMaterial({ color: 0x161216 });
+const eyeMat = new THREE.MeshBasicMaterial({ color: 0xff1505, fog: false });
+const toothMat = new THREE.MeshBasicMaterial({ color: 0xb9b59a });
+function part(parent, geo, material, x, y, z) {
+  const m = new THREE.Mesh(geo, material);
+  m.position.set(x, y, z);
+  parent.add(m);
+  return m;
+}
+const monsters = starts.map((start, i) => {
+  const body = new THREE.Group();   // faces +z
+  part(body, new THREE.CylinderGeometry(0.24, 0.1, 0.9, 7), skin, 0, 1.15, 0).rotation.x = 0.25;
+  const head = part(body, new THREE.SphereGeometry(0.27, 14, 10), skin, 0, 1.72, 0.2);
+  head.scale.y = 1.3;
+  for (const s of [-1, 1]) {
+    part(body, new THREE.SphereGeometry(0.045, 8, 6), eyeMat, s * 0.11, 1.8, 0.45);
+    part(body, new THREE.CylinderGeometry(0.06, 0.03, 0.8, 5), skin, s * 0.14, 0.4, 0);
+    const arm = part(body, new THREE.CylinderGeometry(0.05, 0.025, 1.3, 5), skin, s * 0.33, 1.15, 0.35);
+    arm.rotation.set(-0.8, 0, s * 0.15);              // long arms reaching forward
+  }
+  part(body, new THREE.BoxGeometry(0.22, 0.24, 0.05), new THREE.MeshBasicMaterial({ color: 0x000000 }), 0, 1.6, 0.44);
+  for (let t = -2; t <= 2; t++) {
+    part(body, new THREE.ConeGeometry(0.015, 0.09, 5), toothMat, t * 0.04, 1.68, 0.475).rotation.x = Math.PI;
+    part(body, new THREE.ConeGeometry(0.015, 0.07, 5), toothMat, t * 0.04, 1.52, 0.475);
+  }
+  scene.add(body);
+  body.position.set(start[0], 0, start[1]);
+  return { body, start, side: i % 2 ? 1 : -1, walked: 0 };
+});
+
+// ---- The Pale One: appears at 8 orbs ----
+const BOSS_AT = 8, BOSS_SPEED = 4.2;
+const bossBody = new THREE.Group();
+{
+  const pale = new THREE.MeshLambertMaterial({ color: 0xc9c4b8, emissive: 0x1c1a18 });
+  const black = new THREE.MeshBasicMaterial({ color: 0x000000 });
+  const white = new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false });
+  const blood = new THREE.MeshBasicMaterial({ color: 0x5a0000 });
+  part(bossBody, new THREE.CylinderGeometry(0.2, 0.07, 0.95, 6), pale, 0, 1.15, 0).rotation.x = 0.4;
+  for (let i = 0; i < 4; i++) {                                   // ribs
+    part(bossBody, new THREE.BoxGeometry(0.34, 0.025, 0.05), black, 0, 1.0 + i * 0.12, 0.13 + i * 0.045);
+  }
+  part(bossBody, new THREE.SphereGeometry(0.27, 14, 10), pale, 0, 1.8, 0.25).scale.set(0.85, 1.35, 0.9);
+  for (const s of [-1, 1]) {
+    part(bossBody, new THREE.SphereGeometry(0.085, 10, 8), black, s * 0.095, 1.9, 0.45);   // hollow sockets
+    part(bossBody, new THREE.SphereGeometry(0.022, 8, 6), white, s * 0.095, 1.9, 0.54);    // pinprick eyes
+    part(bossBody, new THREE.ConeGeometry(0.06, 0.75, 6), black, s * 0.26, 2.35, 0.15).rotation.z = -s * 0.5;
+    part(bossBody, new THREE.CylinderGeometry(0.05, 0.02, 0.85, 5), pale, s * 0.14, 0.42, 0);
+    const arm = part(bossBody, new THREE.CylinderGeometry(0.045, 0.02, 1.6, 5), pale, s * 0.36, 1.1, 0.45);
+    arm.rotation.set(-0.95, 0, s * 0.18);
+    for (let c = -1; c <= 1; c++) {                               // claws
+      part(bossBody, new THREE.ConeGeometry(0.018, 0.35, 5), blood, s * 0.5 + c * 0.05, 0.58, 1.17).rotation.x = 2.2;
+    }
+  }
+  part(bossBody, new THREE.SphereGeometry(0.11, 12, 10), black, 0, 1.63, 0.43).scale.set(1, 1.7, 0.6);  // gaping mouth
+  for (let t = -2; t <= 2; t++) {
+    part(bossBody, new THREE.ConeGeometry(0.014, 0.11, 5), toothMat, t * 0.035, 1.75, 0.51).rotation.x = Math.PI;
+    part(bossBody, new THREE.ConeGeometry(0.014, 0.09, 5), toothMat, t * 0.035, 1.5, 0.51);
+  }
+}
+bossBody.scale.setScalar(1.5);                                    // much taller than the others
+bossBody.visible = false;
+scene.add(bossBody);
+const boss = { body: bossBody, start: [0, 0], side: 1, walked: 0, speed: BOSS_SPEED, size: 1.5 };
+monsters.push(boss);
+let bossWarning = 0;
+function spawnBoss(head) {                      // appears in the corner farthest from you
+  bossBody.position.set(head.x > 0 ? -40 : 40, 0, head.z > 0 ? -40 : 40);
+  bossBody.visible = true;
+  bossWarning = 5;
+  monsterScream();
+}
+
+// ---- Sound (made by code, no files needed) ----
+let audio = null, beatIn = 0;
+function initAudio() {
+  if (typeof AudioContext === 'undefined') return;
+  if (audio) { audio.resume(); return; }
+  audio = new AudioContext();
+  for (const f of [46, 49]) {                         // uneasy background drone
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = 'sawtooth'; o.frequency.value = f; g.gain.value = 0.025;
+    const low = audio.createBiquadFilter(); low.frequency.value = 180;
+    o.connect(low).connect(g).connect(audio.destination);
+    o.start();
+  }
+  noiseBuffer = audio.createBuffer(1, audio.sampleRate * 2, audio.sampleRate);
+  const data = noiseBuffer.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  const wind = audio.createBufferSource(), low = audio.createBiquadFilter(), g = audio.createGain();
+  wind.buffer = noiseBuffer; wind.loop = true;
+  low.type = 'lowpass'; low.frequency.value = 320; g.gain.value = 0.07;
+  const gust = audio.createOscillator(), depth = audio.createGain();   // makes the wind rise and fall
+  gust.frequency.value = 0.09; depth.gain.value = 190;
+  gust.connect(depth).connect(low.frequency);
+  wind.connect(low).connect(g).connect(audio.destination);
+  wind.start(); gust.start();
+}
+let noiseBuffer = null;
+// A short burst of filtered noise: leaves, twigs, breath
+function noise(delay, length, pitch, volume, pan = 0) {
+  if (!audio) return;
+  const t = audio.currentTime + delay;
+  const src = audio.createBufferSource(), f = audio.createBiquadFilter();
+  const g = audio.createGain(), p = audio.createStereoPanner();
+  src.buffer = noiseBuffer;
+  f.type = 'bandpass'; f.frequency.value = pitch; f.Q.value = 1.2;
+  g.gain.setValueAtTime(0.001, t);
+  g.gain.exponentialRampToValueAtTime(Math.max(volume, 0.002), t + length * 0.25);
+  g.gain.exponentialRampToValueAtTime(0.001, t + length);
+  p.pan.value = pan;
+  src.connect(f).connect(g).connect(p).connect(audio.destination);
+  src.start(t, Math.random()); src.stop(t + length);
+}
+addEventListener('click', initAudio);
+function tone(type, from, to, length, volume, pan = 0, delay = 0) {
+  if (!audio) return;
+  const t = audio.currentTime + delay;
+  const o = audio.createOscillator(), g = audio.createGain(), p = audio.createStereoPanner();
+  o.type = type;
+  o.frequency.setValueAtTime(from, t);
+  o.frequency.exponentialRampToValueAtTime(to, t + length);
+  g.gain.setValueAtTime(0.001, t);
+  g.gain.exponentialRampToValueAtTime(Math.max(volume, 0.002), t + length * 0.2);
+  g.gain.exponentialRampToValueAtTime(0.001, t + length);
+  p.pan.value = pan;
+  o.connect(g).connect(p).connect(audio.destination);
+  o.start(t); o.stop(t + length);
+}
+// ---- Forest noises, from random directions ----
+const side = () => Math.random() * 2 - 1;
+function chirp() {
+  const pan = side(), pitch = 2200 + Math.random() * 1500;
+  const count = 2 + Math.floor(Math.random() * 4);
+  for (let i = 0; i < count; i++) tone('sine', pitch, pitch * 1.35, 0.09, 0.07, pan, i * 0.14);
+}
+function rustle(pan = side(), volume = 0.3) {
+  for (let i = 0; i < 9; i++) noise(i * 0.07 + Math.random() * 0.04, 0.12, 1500 + Math.random() * 3000, volume * (0.4 + Math.random()), pan);
+}
+function twig() {
+  const pan = side();
+  noise(0, 0.04, 2500, 0.8, pan);
+  noise(0.09, 0.03, 1700, 0.5, pan);
+}
+function owl() {
+  const pan = side();
+  tone('sine', 390, 350, 0.35, 0.12, pan);
+  tone('sine', 360, 300, 0.7, 0.14, pan, 0.5);
+}
+function whisper() {                                        // close to one ear
+  const pan = Math.random() < 0.5 ? -0.9 : 0.9;
+  for (let i = 0; i < 6; i++) noise(i * 0.22, 0.2, 700 + Math.random() * 1600, 0.12, pan);
+}
+function scream() {                                         // far away
+  const pan = side();
+  tone('triangle', 700, 1100, 0.5, 0.05, pan);
+  tone('triangle', 1100, 380, 1.3, 0.05, pan, 0.45);
+}
+function creak() { tone('sawtooth', 95, 130, 1.4, 0.06, side()); }
+// [sound, shortest wait, longest wait] in seconds
+const noises = [[chirp, 3, 9], [rustle, 5, 12], [twig, 7, 18], [owl, 14, 30],
+                [creak, 12, 25], [whisper, 25, 50], [scream, 35, 70]]
+  .map(([play, min, max]) => ({ play, min, max, wait: min + Math.random() * (max - min) }));
+function forestNoises(dt, closest) {
+  for (const n of noises) {
+    n.wait -= dt;
+    if (n.wait > 0) continue;
+    n.wait = n.min + Math.random() * (n.max - n.min);
+    if (n.play === chirp && closest < 14) continue;         // birds go silent when a monster is near
+    n.play();
+  }
+}
+
+function footstep(volume, pan = 0) {
+  tone('sine', 95, 45, 0.13, volume, pan);        // thud
+  noise(0, 0.09, 900, volume * 0.6, pan);         // leaves crunching
+}
+function monsterStep(m, distance, head) {
+  m.walked += distance;
+  if (m.walked < 0.9) return;                     // one step every 0.9 m
+  m.walked = 0;
+  const to = m.body.position.clone().sub(head);
+  const d = to.length();
+  if (d > 20) return;
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.getWorldQuaternion(new THREE.Quaternion()));
+  footstep(0.7 * (1 - d / 20), to.normalize().dot(right));
+  if (m === boss) tone('sine', 55, 28, 0.3, 0.9 * (1 - d / 20), to.dot(right));   // heavier stomp
+}
+// Your hand just landed: play a step and buzz that controller
+function handStep(h) {
+  footstep(0.35, h.side === 'left' ? -0.5 : 0.5);
+  const session = renderer.xr.getSession();
+  if (!session) return;
+  for (const source of session.inputSources) {
+    if (source.handedness === h.side) source.gamepad?.hapticActuators?.[0]?.pulse(0.6, 60);
+  }
+}
+
+// Jump scare scream: several harsh voices that clash, plus a rasping hiss
+function monsterScream() {
+  for (const [from, to] of [[950, 260], [1010, 300], [1430, 340], [210, 70]]) {
+    tone('sawtooth', from * 0.6, from, 0.25, 0.22);          // shoots up
+    tone('sawtooth', from, to, 1.4, 0.22, 0, 0.2);           // then falls
+  }
+  noise(0, 1.6, 2400, 0.9);
+  noise(0.1, 1.4, 900, 0.7);
+}
+
+function sounds(dt, head) {
+  let closest = Infinity;
+  if (grace > 0) { forestNoises(dt, closest); return; }
+  for (const m of monsters) if (m.body.visible) closest = Math.min(closest, m.body.position.distanceTo(head));
+  forestNoises(dt, closest);
+  beatIn -= dt;
+  if (closest < 14 && beatIn <= 0) {                  // heartbeat speeds up as they get near
+    tone('sine', 70, 40, 0.18, 0.5);
+    beatIn = 0.3 + closest / 14;
+  }
+}
+
+let eaten = false, grace = 8, near = false;
+let gateOpen = false, escaped = false;
+function openGate() {
+  gateOpen = true;
+  beam.visible = true;
+  lamps.forEach(l => l.material.color.set(0x44ff66));
+  solids.splice(solids.indexOf(gate.solid), 1);
+  tone('sawtooth', 80, 30, 2.5, 0.5);                        // heavy metal groan
+}
+function closeGate() {
+  if (gateOpen) solids.push(gate.solid);
+  gateOpen = false;
+  escaped = false;
+  beam.visible = false;
+  gate.mesh.position.y = 3;
+  lamps.forEach(l => l.material.color.set(0xff2a1a));
+}
+
+function moveMonsters(dt, targets) {
+  grace -= dt;
+  if (grace > 0) return;
+  const speed = 2.0 + score * 0.1;            // they get faster as you collect orbs
+  monsters.forEach((m, index) => {
+    if (!m.body.visible) return;
+    const pace = m.speed || speed, size = m.size || 1;
+    const p = m.body.position;
+    // go for the nearest player on low ground; if everyone is up high, wait under the nearest
+    let target = null, best = Infinity;
+    for (const t of targets) {
+      if (t.player.eaten || t.player.escaped) continue;
+      const score_ = Math.hypot(t.head.x - p.x, t.head.z - p.z) + (t.head.y > SAFE_HEIGHT || inLobby(t.head) ? 1000 : 0);
+      if (score_ < best) { best = score_; target = t; }
+    }
+    if (!target) return;
+    const head = target.head, safe = head.y > SAFE_HEIGHT || inLobby(head);
+    let dx = head.x - p.x, dz = head.z - p.z;
+    const d = Math.hypot(dx, dz) || 1;
+    dx /= d; dz /= d;
+    if (!safe && d < 0.75 * size) { caught(target, index); return; }
+    const beforeX = p.x, beforeZ = p.z;
+    if (!safe || d > 2) {                      // wait underneath if you're up high
+      p.x += dx * pace * dt;
+      p.z += dz * pace * dt;
+    }
+    const probe = new THREE.Vector3(p.x, 0.8, p.z);
+    const n = pushOut(probe, 0.55);
+    if (n) {                                   // slide around trees
+      p.x = probe.x - n.z * m.side * pace * dt;
+      p.z = probe.z + n.x * m.side * pace * dt;
+    }
+    for (const other of monsters) {            // don't stack on each other
+      if (other === m || !other.body.visible) continue;
+      const gap = p.distanceTo(other.body.position);
+      if (gap > 0 && gap < 1.2) p.addScaledVector(p.clone().sub(other.body.position), (1.2 - gap) / gap * 0.5);
+    }
+    if (inLobby(p, 0.7)) {                     // stopped at the edge; shuffle around it
+      if (Math.abs(p.x) > Math.abs(p.z)) {
+        p.x = (Math.sign(p.x) || 1) * (LOBBY + 0.7);
+        if (!safe) p.z += (Math.sign(dz) || m.side) * pace * dt;
+      } else {
+        p.z = (Math.sign(p.z) || 1) * (LOBBY + 0.7);
+        if (!safe) p.x += (Math.sign(dx) || m.side) * pace * dt;
+      }
+    }
+    monsterStep(m, Math.hypot(p.x - beforeX, p.z - beforeZ), headWorld());
+    m.body.rotation.y = Math.atan2(dx, dz);
+    p.y = Math.abs(Math.sin(time * 11 + m.side)) * 0.12;
+  });
+}
+
+// ---- Score display, stuck to your view ----
+const canvas = document.createElement('canvas');
+canvas.width = 512; canvas.height = 96;
+const ctx = canvas.getContext('2d');
+const hudTexture = new THREE.CanvasTexture(canvas);
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(0.4, 0.075),
+  new THREE.MeshBasicMaterial({ map: hudTexture, transparent: true, depthTest: false }));
+hud.position.set(0, 0.22, -0.9);
+hud.renderOrder = 999;
+camera.add(hud);
+
+let score = 0, time = 0, lastText = '';
+function drawHud() {
+  const again = over ? '  (A to restart)' : '';
+  const text = lostHost ? 'Host left. Reload the page.'
+    : eaten ? (over ? 'Game over!' + again : 'You got eaten! Watching friends')
+    : escaped ? `You escaped! ${time.toFixed(1)}s` + again
+    : bossWarning > 0 ? 'SOMETHING ELSE IS COMING...'
+    : gateOpen ? 'Gate is open! Run to the light'
+    : grace > 0 ? `Monsters wake in ${Math.ceil(grace)}...`
+    : !leftLobby && inLobby(headWorld()) ? `Safe zone   Orbs ${score}/${orbs.length}`
+    : near ? `RUN! Orbs ${score}/${orbs.length}`
+    : `Orbs ${score}/${orbs.length}   ${Math.floor(time)}s`;
+  if (text === lastText) return;
+  lastText = text;
+  ctx.clearRect(0, 0, 512, 96);
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.fillRect(0, 0, 512, 96);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 34px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, 256, 48);
+  hudTexture.needsUpdate = true;
+}
+
+// ---- Movement ----
+const velocity = new THREE.Vector3();
+const history = [];
+let wasAnchored = false, frames = 0, canTurn = true;
+
+function restart() {
+  me.eaten = me.escaped = false;
+  for (const p of players.values()) p.eaten = p.escaped = false;
+  over = false;
+  clearScare();
+  rig.position.set(0, 0, 0);
+  rig.rotation.set(0, 0, 0);
+  velocity.set(0, 0, 0);
+  unlockDoor();
+  placeInLobby();
+  history.length = 0;
+  wasAnchored = false;
+  hands.forEach(h => { h.ready = false; h.anchored = false; });
+  orbs.forEach(o => o.visible = true);
+  score = 0; time = 0;
+  eaten = false; grace = 8; near = false;
+  closeGate();
+  bossBody.visible = false;
+  bossWarning = 0;
+  monsters.forEach(m => m.body.position.set(m.start[0], 0, m.start[1]));
+}
+
+function headWorld() {
+  rig.updateMatrixWorld(true);
+  return camera.position.clone().applyMatrix4(rig.matrixWorld);
+}
+
+function turn(angle) {
+  const before = headWorld();
+  rig.rotation.y += angle;
+  const after = headWorld();
+  rig.position.x += before.x - after.x;
+  rig.position.z += before.z - after.z;
+  hands.forEach(h => { h.ready = false; h.anchored = false; });
+}
+
+function move(dt) {
+  const start = rig.position.clone();
+
+  // Gravity (while holding on, only a tiny downward nudge)
+  if (wasAnchored) velocity.set(0, 0, 0);
+  velocity.y -= GRAVITY * dt;
+  rig.position.addScaledVector(velocity, dt);
+  rig.updateMatrixWorld(true);
+
+  const correction = new THREE.Vector3();
+  let count = 0;
+  for (const h of hands) {
+    h.mesh.visible = h.grip.visible;
+    if (!h.grip.visible) { h.ready = false; h.anchored = false; continue; }
+    handTarget(h, h.want);
+    if (!h.ready) { h.pos.copy(h.want); pushOut(h.pos, HAND_R); h.ready = true; continue; }
+
+    if (h.anchored) {
+      const away = h.want.clone().sub(h.pos);
+      // let go when you lift off the surface, or stretch too far
+      if (away.dot(h.normal) > 0.006 || away.length() > 0.7) h.anchored = false;
+    }
+    if (!h.anchored) {
+      // move in small steps so fast swings can't pass through things
+      const from = h.pos.clone();
+      const steps = Math.max(1, Math.ceil(from.distanceTo(h.want) / 0.04));
+      for (let i = 1; i <= steps; i++) {
+        h.pos.lerpVectors(from, h.want, i / steps);
+        const n = pushOut(h.pos, HAND_R);
+        if (n) { h.anchored = true; h.normal.copy(n); break; }
+      }
+    }
+    if (h.anchored) {
+      if (h.airTime > 0.08) handStep(h);          // only on a fresh touch, not while resting
+      if (h.airTime > 0) h.holdTime = 0;
+      if (h.normal.y < 0.7) {                     // walls and trunks are slippery
+        h.holdTime = (h.holdTime || 0) + dt;
+        h.pos.y -= Math.min(4, Math.max(0, h.holdTime - WALL_GRIP) * SLIDE) * dt;
+      }
+      h.airTime = 0;
+      correction.add(h.pos).sub(h.want); count++;
+    } else h.airTime = (h.airTime || 0) + dt;
+  }
+  if (count) rig.position.addScaledVector(correction, 1 / count);
+
+  // Keep head and body out of solid things
+  let grounded = false;
+  for (const [drop, radius] of [[0.42, BODY_R], [0, HEAD_R]]) {
+    const p = headWorld(); p.y -= drop;
+    const old = p.clone();
+    const n = pushOut(p, radius);
+    if (!n) continue;
+    rig.position.add(p.sub(old));
+    const into = velocity.dot(n);
+    if (into < 0) velocity.addScaledVector(n, -into);
+    if (n.y > 0.7) grounded = true;
+  }
+
+  // Launch: keep the speed you built up while pushing
+  if (count) {
+    history.push(rig.position.clone().sub(start).divideScalar(dt));
+    if (history.length > 6) history.shift();
+  } else if (wasAnchored && history.length) {
+    velocity.set(0, 0, 0);
+    history.forEach(v => velocity.add(v));
+    velocity.multiplyScalar(JUMP_BOOST / history.length).clampLength(0, MAX_SPEED);
+    history.length = 0;
+  } else if (grounded) {
+    velocity.x *= Math.exp(-8 * dt);
+    velocity.z *= Math.exp(-8 * dt);
+  }
+  wasAnchored = count > 0;
+
+  // Update hand visuals
+  rig.updateMatrixWorld(true);
+  for (const h of hands) {
+    if (!h.grip.visible) continue;
+    if (!h.anchored) { handTarget(h, h.pos); pushOut(h.pos, HAND_R); }
+    h.mesh.position.copy(h.pos);
+  }
+}
+
+function buttons() {
+  const session = renderer.xr.getSession();
+  if (!session) return;
+  for (const source of session.inputSources) {
+    const pad = source.gamepad;
+    if (!pad) continue;
+    const h = hands.find(h => h.side === source.handedness);
+    if (h) curl(h, pad.buttons[0]?.value || 0, pad.buttons[1]?.value || 0);
+    if (source.handedness !== 'right') continue;
+    const x = pad.axes[2] || 0;
+    if (canTurn && Math.abs(x) > 0.7) { turn(-Math.sign(x) * Math.PI / 6); canTurn = false; }
+    if (Math.abs(x) < 0.3) canTurn = true;
+    if (pad.buttons[4]?.pressed) askRestart();
+  }
+}
+
+// ---- Multiplayer ----
+// The first player to use a room code is the host: their headset runs the monsters and orbs.
+const me = { eaten: false, escaped: false };
+const players = new Map();        // friends, by connection id
+let peer = null, hostLink = null, isGuest = false, lostHost = false;
+let myId = 'host', slot = 0, over = false, sendIn = 0, scare = null, latest = null;
+const statusBox = document.getElementById('status');
+const say = text => { statusBox.textContent = text; };
+
+function makeAvatar(n) {
+  const color = [0x3d8bff, 0xff8a3d, 0x55cc55, 0xdd55dd, 0xeeee55, 0x55dddd, 0xff5566, 0xffffff][n % 8];
+  const tint = new THREE.MeshLambertMaterial({ color, emissive: color, emissiveIntensity: 0.25 });
+  const head = new THREE.Group(), body = new THREE.Group();
+  part(head, new THREE.SphereGeometry(0.17, 16, 12), tint, 0, 0, 0);
+  part(head, new THREE.SphereGeometry(0.11, 12, 10), pad, 0, -0.02, -0.09);       // face
+  for (const s of [-1, 1]) {
+    part(head, new THREE.SphereGeometry(0.022, 8, 6), new THREE.MeshBasicMaterial({ color: 0x000000 }), s * 0.045, 0.02, -0.195);
+  }
+  part(body, new THREE.CapsuleGeometry(0.18, 0.25, 4, 10), tint, 0, -0.42, 0);
+  const left = makeHand().hand, right = makeHand().hand;
+  left.scale.x = -1;
+  const all = [head, body, left, right];
+  all.forEach(o => { o.visible = false; scene.add(o); });
+  return { head, body, left, right, all };
+}
+
+const pack = (position, quaternion) => [...position.toArray(), ...quaternion.toArray()];
+function unpack(object, a) {
+  object.position.fromArray(a, 0);
+  object.quaternion.fromArray(a, 3);
+}
+function myPose() {
+  const pose = { head: pack(headWorld(), camera.getWorldQuaternion(new THREE.Quaternion())), l: null, r: null };
+  for (const h of hands) {
+    if (h.mesh.visible) pose[h.side === 'left' ? 'l' : 'r'] = pack(h.pos, h.mesh.quaternion);
+  }
+  return pose;
+}
+function drawFriend(p) {
+  const show = !!p.pose && !p.eaten && !p.escaped;
+  p.avatar.all.forEach(o => o.visible = false);
+  if (!show) return;
+  const { head, body, left, right } = p.avatar;
+  unpack(head, p.pose.head);
+  head.visible = body.visible = true;
+  body.position.copy(head.position);
+  if (p.pose.l) { unpack(left, p.pose.l); left.visible = true; }
+  if (p.pose.r) { unpack(right, p.pose.r); right.visible = true; }
+}
+function addFriend(id) {
+  if (!players.has(id)) players.set(id, { avatar: makeAvatar(players.size), eaten: false, escaped: false, pose: null, seen: 0 });
+  return players.get(id);
+}
+function removeFriend(id) {
+  players.get(id)?.avatar.all.forEach(o => scene.remove(o));
+  players.delete(id);
+}
+
+// ---- Jump scare: a copy of the monster appears in your face ----
+function showScare(index) {
+  clearScare();
+  const m = monsters[index], size = m.size || 1;
+  const head = headWorld();
+  const look = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize();
+  const copy = m.body.clone();
+  copy.visible = true;
+  copy.position.set(head.x + look.x * 0.8 * size, head.y - 1.75 * size, head.z + look.z * 0.8 * size);
+  copy.rotation.y = Math.atan2(-look.x, -look.z);
+  scene.add(copy);
+  scare = { copy, index, left: 2 };
+  monsterScream();
+}
+function clearScare() {
+  if (scare) scene.remove(scare.copy);
+  scare = null;
+}
+function caught(target, index) {                  // host only
+  target.player.eaten = true;
+  if (target.player === me) { eaten = true; showScare(index); }
+  else target.player.conn.send({ type: 'eaten', index });
+}
+
+// ---- Host side ----
+function hostUpdate(dt, inVR) {
+  const now = performance.now();
+  const targets = [];
+  if (inVR) {
+    targets.push({ player: me, head: headWorld(),
+                   hands: hands.filter(h => h.mesh.visible).map(h => h.pos) });
+  }
+  for (const p of players.values()) {
+    if (!p.pose || now - p.seen > 4000) { p.pose = null; continue; }    // headset off
+    targets.push({ player: p, head: new THREE.Vector3().fromArray(p.pose.head),
+                   hands: [p.pose.l, p.pose.r].filter(Boolean).map(a => new THREE.Vector3().fromArray(a)) });
+  }
+  over = targets.length > 0 && targets.every(t => t.player.eaten || t.player.escaped);
+  if (targets.length && !over) {
+    time += dt;
+    for (const t of targets) {
+      if (t.player.eaten || t.player.escaped) continue;
+      for (const orb of orbs) {
+        if (orb.visible && (orb.position.distanceTo(t.head) < 0.4 ||
+            t.hands.some(h => orb.position.distanceTo(h) < 0.35))) orb.visible = false;
+      }
+      if (gateOpen && t.head.z < -HALF - 3) t.player.escaped = true;
+    }
+    score = orbs.filter(o => !o.visible).length;
+    if (score >= BOSS_AT && !bossBody.visible) spawnBoss(targets[0].head);
+    bossWarning -= dt;
+    if (score === orbs.length && !gateOpen) openGate();
+    moveMonsters(dt, targets);
+  }
+  eaten = me.eaten;
+  escaped = me.escaped;
+}
+function worldState() {
+  const list = {};
+  if (renderer.xr.isPresenting) list.host = { pose: myPose(), eaten: me.eaten, escaped: me.escaped };
+  for (const [id, p] of players) list[id] = { pose: p.pose, eaten: p.eaten, escaped: p.escaped };
+  return { type: 'world', orbs: orbs.map(o => o.visible), time, grace, bossWarning, gateOpen, over,
+           monsters: monsters.map(m => [...m.body.position.toArray(), m.body.rotation.y, m.body.visible]),
+           players: list };
+}
+
+// ---- Guest side ----
+function applyWorld(w) {
+  latest = w;
+  w.orbs.forEach((v, i) => orbs[i].visible = v);
+  score = w.orbs.filter(v => !v).length;
+  time = w.time; grace = w.grace; bossWarning = w.bossWarning; over = w.over;
+  if (w.gateOpen && !gateOpen) openGate();
+  if (!w.gateOpen && gateOpen) closeGate();
+  w.monsters.forEach(([x, y, z, , visible], i) => {
+    const body = monsters[i].body;
+    if (visible && !body.visible) { body.position.set(x, y, z); monsterScream(); }
+    body.visible = visible;
+  });
+  for (const id of [...players.keys()]) if (!(id in w.players)) removeFriend(id);
+  for (const [id, info] of Object.entries(w.players)) {
+    if (id === myId) { eaten = me.eaten = info.eaten; escaped = me.escaped = info.escaped; continue; }
+    Object.assign(addFriend(id), info);
+  }
+}
+function guestMonsters(dt) {                      // glide smoothly between updates
+  if (!latest) return;
+  const head = headWorld();
+  latest.monsters.forEach(([x, y, z, turnTo], i) => {
+    const m = monsters[i];
+    if (!m.body.visible) return;
+    const before = m.body.position.clone();
+    m.body.position.lerp(new THREE.Vector3(x, y, z), Math.min(1, dt * 15));
+    m.body.rotation.y = turnTo;
+    monsterStep(m, Math.hypot(m.body.position.x - before.x, m.body.position.z - before.z), head);
+  });
+}
+
+function askRestart() {
+  if (!over) return;                              // only between rounds
+  if (isGuest) hostLink?.send({ type: 'restart' });
+  else restartAll();
+}
+function restartAll() {
+  restart();
+  for (const p of players.values()) p.conn.send({ type: 'restart' });
+}
+
+// ---- Connecting ----
+function host(room) {
+  peer = new Peer(room);
+  peer.on('open', () => say('You are the host. Friends join with the same code.'));
+  peer.on('connection', conn => {
+    conn.on('open', () => {
+      if (players.size >= 7) { conn.close(); return; }
+      addFriend(conn.peer).conn = conn;
+      conn.send({ type: 'welcome', slot: players.size });
+      say(`Hosting: ${players.size + 1} players`);
+    });
+    conn.on('data', msg => {
+      const p = players.get(conn.peer);
+      if (!p) return;
+      if (msg.type === 'pose') { p.pose = msg.pose; p.seen = performance.now(); }
+      if (msg.type === 'restart') askRestart();
+    });
+    conn.on('close', () => { removeFriend(conn.peer); say(`Hosting: ${players.size + 1} players`); });
+  });
+  peer.on('error', err => {
+    if (err.type === 'unavailable-id') { peer.destroy(); join(room); }     // someone is hosting already
+    else say('Connection problem: ' + err.type);
+  });
+}
+function join(room) {
+  isGuest = true;
+  say('Joining...');
+  peer = new Peer();
+  peer.on('open', id => {
+    myId = id;
+    hostLink = peer.connect(room);
+    hostLink.on('data', msg => {
+      if (msg.type === 'welcome') { slot = msg.slot; restart(); say('Joined! Press Enter VR.'); }
+      if (msg.type === 'world') applyWorld(msg);
+      if (msg.type === 'eaten') { eaten = me.eaten = true; showScare(msg.index); }
+      if (msg.type === 'restart') restart();
+    });
+    hostLink.on('close', () => { lostHost = true; say('Host left. Reload the page.'); });
+  });
+  peer.on('error', err => say('Could not join (' + err.type + '). Reload and try again.'));
+}
+
+const roomInput = document.getElementById('room'), joinButton = document.getElementById('join');
+roomInput.value = new URLSearchParams(location.search).get('room') || '';
+joinButton.addEventListener('click', () => {
+  const code = roomInput.value.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!code) { say('Type a room code first'); return; }
+  if (typeof Peer === 'undefined') { say('Multiplayer did not load. Check your internet.'); return; }
+  joinButton.disabled = roomInput.disabled = true;
+  say('Connecting...');
+  host('monsterforest-' + code);
+});
+
+// ---- Game loop ----
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 1 / 30);
+  const inVR = renderer.xr.isPresenting && ++frames > 10;
+  const solo = !isGuest && players.size === 0;
+  if (inVR) {
+    if (frames === 11) placeInLobby();
+    buttons();
+    // with friends you can keep moving after being eaten, to watch
+    if (!solo || (!eaten && !escaped)) move(dt);
+    if (rig.position.y < -10) { placeInLobby(); velocity.set(0, 0, 0); }
+    if (!leftLobby && !inLobby(headWorld(), 0.6)) lockDoor();
+  }
+  if (isGuest) guestMonsters(dt);
+  else hostUpdate(dt, inVR);
+
+  const head = headWorld();
+  sky.position.copy(head);
+  near = !eaten && !escaped && grace <= 0 && head.y <= SAFE_HEIGHT && !inLobby(head) &&
+    monsters.some(m => m.body.visible && Math.hypot(m.body.position.x - head.x, m.body.position.z - head.z) < 7);
+  if (inVR && !over && !eaten) sounds(dt, head);
+  torch.intensity = near && Math.random() < 0.08 ? 6 : 58;   // flickers when they're close
+
+  // send updates 20 times a second
+  sendIn -= dt;
+  if (sendIn <= 0) {
+    sendIn = 0.05;
+    if (isGuest) { if (inVR && hostLink?.open) hostLink.send({ type: 'pose', pose: myPose() }); }
+    else if (players.size) {
+      const world = worldState();
+      for (const p of players.values()) if (p.conn.open) p.conn.send(world);
+    }
+  }
+
+  orbs.forEach(o => o.rotation.y += dt * 2);
+  if (gateOpen) gate.mesh.position.y = Math.min(9.5, gate.mesh.position.y + dt * 2.5);   // gate slides up
+  for (const p of players.values()) drawFriend(p);
+  if (scare && !(solo && eaten) && (scare.left -= dt) <= 0) clearScare();
+  drawHands();
+  drawHud();
+  const hidden = scare && monsters[scare.index].body;     // don't draw that monster twice
+  const was = hidden && hidden.visible;
+  if (hidden) hidden.visible = false;
+  renderer.render(scene, camera);
+  if (hidden) hidden.visible = was;
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
